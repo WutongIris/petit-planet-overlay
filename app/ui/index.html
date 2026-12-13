@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>星布谷地博物志 · 游戏内速查悬浮窗</title>
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="overlay-backdrop" class="overlay-backdrop">
+    <div id="overlay-shell" class="overlay-shell" role="dialog" aria-label="星布谷地博物志速查">
+      <!-- Top Header -->
+      <header class="overlay-header">
+        <div class="header-bar">
+          <div class="header-left">
+            <img src="./icon.png" alt="星布谷地" class="brand-icon" />
+            <span class="brand-title">博物志速查</span>
+            <button id="btn-back" type="button" class="btn-dark" title="返回上一页" disabled>◂ 返回</button>
+            <button id="btn-rescan" type="button" class="btn-dark" title="重新识别当前画面">⟳ 重识</button>
+          </div>
+
+          <div class="search-wrap">
+            <form id="search-form" class="search-form" autocomplete="off">
+              <input
+                id="search-input"
+                type="text"
+                class="search-input"
+                placeholder="快速检索物品、生物、配方、NPC 或编号…"
+              />
+            </form>
+            <div id="search-dropdown" class="search-dropdown hidden"></div>
+          </div>
+
+          <div class="header-right">
+            <button id="app-update-badge" type="button" class="update-badge hidden" title="发现程序新版本，点击查看详情"></button>
+            <button id="sync-badge" type="button" class="sync-badge hidden" title="点击查看识别索引热更详情"></button>
+            <span id="elapsed-badge" class="elapsed-badge hidden"></span>
+            <button id="btn-prefs" type="button" class="btn-dark btn-hotkey" title="打开首选项修改识别快捷键">
+              快捷键: F4
+            </button>
+            <button id="btn-hide" type="button" class="btn-akane" title="按快捷键或 ESC 关闭遮罩">
+              ESC 收起 ✕
+            </button>
+          </div>
+        </div>
+
+        <!-- Candidate Switcher / OCR Miss Hint -->
+        <div id="candidates-bar" class="candidates-bar hidden"></div>
+
+        <!-- Cooking Exploration Banner -->
+        <div id="cooking-banner" class="cooking-banner hidden"></div>
+
+        <!-- Free-Explore Cooking Reverse Lookup Drawer -->
+        <div id="free-explore-drawer" class="free-explore-drawer hidden"></div>
+
+        <!-- NPC Gift Verdict / Overview Banner -->
+        <div id="gift-banner" class="gift-banner hidden"></div>
+      </header>
+
+      <!-- Remote Wiki Iframe Container -->
+      <main class="frame-stage">
+        <div id="frame-status" class="frame-status">
+          <span id="frame-status-text">正在加载在线博物志…</span>
+          <button id="btn-frame-retry" type="button" class="btn-status-action hidden">重试加载</button>
+        </div>
+        <iframe
+          id="wiki-frame"
+          class="wiki-frame"
+          title="星布谷地博物志"
+          referrerpolicy="no-referrer-when-downgrade"
+        ></iframe>
+      </main>
+    </div>
+  </div>
+
+  <!-- Preferences Modal -->
+  <div id="prefs-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="悬浮窗首选项">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title">悬浮窗首选项</h2>
+          <p class="modal-sub">修改呼出 / 识别与收起的全局快捷键（配置即时保存并生效）</p>
+        </div>
+        <button id="btn-prefs-close" type="button" class="modal-close" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="preview-box">
+          <div>
+            <div class="preview-label">当前设定快捷键</div>
+            <div id="prefs-draft-label" class="preview-value">F4</div>
+          </div>
+          <div class="preview-status">
+            <div>状态: <strong id="prefs-reg-state">已全局注册</strong></div>
+            <div id="prefs-mode-note" class="preview-note">支持单键与多键组合，立即生效</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-label">快捷录制（推荐）</div>
+          <div class="record-row">
+            <button id="btn-record" type="button" class="btn-record">点击录制新快捷键 / 组合键</button>
+            <button id="btn-record-cancel" type="button" class="btn-light hidden">取消录制</button>
+          </div>
+          <p id="prefs-live-hint" class="live-hint hidden"></p>
+        </div>
+
+        <div>
+          <div class="section-label">常用预设</div>
+          <div id="prefs-presets" class="preset-grid"></div>
+        </div>
+
+        <div class="manual-box">
+          <div class="section-label">手动组合</div>
+          <div class="manual-row">
+            <div id="prefs-modifiers" class="modifier-group"></div>
+            <span class="plus-sign">+</span>
+            <select id="prefs-key-select" class="key-select"></select>
+          </div>
+        </div>
+
+        <div class="sync-box">
+          <div class="sync-row">
+            <div class="sync-info">
+              <div class="section-label" style="margin-bottom:2px">版本与识别索引更新 <span id="prefs-app-version" class="modal-ver"></span></div>
+              <div id="app-update-text" class="sync-msg">正在检查程序版本…</div>
+              <div id="data-sync-text" class="sync-msg" style="margin-top:2px">正在初始化…</div>
+              <div id="data-sync-meta" class="sync-sub">图鉴新增道具 / 菜谱 / NPC 时将自动同步索引，无需重下程序</div>
+            </div>
+            <div class="sync-actions">
+              <button id="btn-app-download" type="button" class="btn-akane hidden">下载新版</button>
+              <button id="btn-sync-data" type="button" class="btn-light">检查更新</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="prefs-caution" class="alert-caution hidden"></div>
+        <div id="prefs-message" class="alert-message hidden"></div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="btn-prefs-reset" type="button" class="btn-light">恢复默认 (F4)</button>
+        <div class="foot-actions">
+          <button id="btn-prefs-cancel" type="button" class="btn-light">取消</button>
+          <button id="btn-prefs-save" type="button" class="btn-akane btn-save">保存并生效</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

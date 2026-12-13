@@ -1,0 +1,86 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Clippy & Frontend Syntax Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: Check overlay UI script syntax
+        shell: pwsh
+        run: node --check app/ui/app.js
+
+      - name: Run cargo clippy
+        shell: pwsh
+        working-directory: app/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run cargo check
+        shell: pwsh
+        working-directory: app/src-tauri
+        run: cargo check
+
+  release:
+    name: Build & Publish Windows Exe Release
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - name: Build release binary
+        shell: pwsh
+        working-directory: app/src-tauri
+        run: cargo build --release
+
+      - name: Publish exe to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $exe = "app/src-tauri/target/release/petit-planet-wiki-overlay.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found: $exe"
+          }
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            gh release upload $tag $exe --clobber
+          } else {
+            gh release create $tag $exe --title "$tag" --generate-notes
+          }

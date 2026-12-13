@@ -1,0 +1,23 @@
+# Rust / Tauri
+app/src-tauri/target/
+app/dist/
+node_modules/
+
+# Runtime lookup data & archives (auto-fetched on first launch)
+data/
+app/data/
+*.zip
+
+# Local images & logs
+*.png
+!app/ui/icon.png
+!app/src-tauri/icons/*.png
+*.jpg
+*.webp
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
