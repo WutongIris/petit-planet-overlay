@@ -249,9 +249,28 @@ fn apply_window_viewport(
 ) {
     if let Some(mon) = monitor {
         let _ = win.set_position(PhysicalPosition::new(mon.x, mon.y));
-        let _ = win.set_size(PhysicalSize::new(mon.w as u32, mon.h as u32));
         let scale = win.scale_factor().unwrap_or(1.0);
-        let vp = compute_overlay_viewport(client, mon, scale);
+        let dpi = if scale.is_finite() && scale > 0.5 {
+            scale
+        } else {
+            1.0
+        };
+        let vp = compute_overlay_viewport(client, mon, dpi);
+        let win_w = ((vp.width as f64) * dpi)
+            .round()
+            .clamp(320.0, mon.w.max(320) as f64) as u32;
+        let win_h = ((vp.height as f64) * dpi)
+            .round()
+            .clamp(240.0, mon.h.max(240) as f64) as u32;
+        let active = client.unwrap_or(mon);
+        let desired_x = active.x + (active.w - (win_w as i32)) / 2;
+        let desired_y = active.y + (active.h - (win_h as i32)) / 2;
+        let max_x = mon.x + (mon.w - (win_w as i32)).max(0);
+        let max_y = mon.y + (mon.h - (win_h as i32)).max(0);
+        let win_x = desired_x.clamp(mon.x, max_x);
+        let win_y = desired_y.clamp(mon.y, max_y);
+        let _ = win.set_size(PhysicalSize::new(win_w, win_h));
+        let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
         if let Ok(vp_json) = serde_json::to_string(&vp) {
             let js = format!(
                 "if (window.__setOverlayViewport) {{ window.__setOverlayViewport({vp_json}); }} else {{ window.__PENDING_OVERLAY_VIEWPORT__ = {vp_json}; }}"
@@ -660,15 +679,16 @@ pub fn run() {
                 "window.__WIKI_ASSET_BASE__ = '{asset_base}'; window.__WIKI_APP_VERSION__ = '{app_version}';"
             );
 
-            let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let shell_entry = format!("index.html?shell={app_version}");
+            let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(shell_entry.into()))
                 .title("星布谷地博物志 悬浮窗")
                 .inner_size(1280.0, 720.0)
                 .visible(false)
-                .transparent(true)
+                .transparent(false)
                 .decorations(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
-                .shadow(false)
+                .shadow(true)
                 .resizable(false)
                 .initialization_script(&init_script)
                 .build()?;

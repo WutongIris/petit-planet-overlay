@@ -19,7 +19,7 @@
   - 详细图鉴通过内嵌在线 Wiki（默认 `https://petit-planet-wiki.wuiris.com`）实时加载；启动时后台自动拉取并增量热更 `search_index.json`、`recipes.json`、`npc_gifts.json`、`icon_index.bin` 至 `%LOCALAPPDATA%\PetitPlanetWiki\data`，同时检测程序新版本并在顶栏及「首选项」提供一键跳转下载。
 - **自定义热键与可靠收起**：
   - 右键系统托盘图标 → **首选项**，支持录制或手动组合任意快捷键，持久化保存至 `%LOCALAPPDATA%\PetitPlanetWiki\settings.json`。
-  - 除全局快捷键切换外，无论焦点在顶栏还是下方图鉴内，按 `ESC` 或点击遮罩空白处均可立即收起悬浮窗。
+  - 除全局快捷键切换外，无论焦点在顶栏还是下方图鉴内，按 `ESC` 或点击右上角「ESC 收起」均可立即收起悬浮窗。
 
 ## 目录结构
 

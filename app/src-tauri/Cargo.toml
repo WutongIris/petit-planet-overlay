@@ -1,6 +1,6 @@
 [package]
 name = "petit-planet-wiki-overlay"
-version = "1.0.0"
+version = "1.0.1"
 description = "Petit Planet Wiki In-Game Overlay"
 edition = "2021"
 
