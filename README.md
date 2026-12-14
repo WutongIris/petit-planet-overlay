@@ -49,7 +49,7 @@ pepit-planet-wiki-app/
 
 ### 直接运行（推荐）
 
-- **系统要求**：Windows 10 / 11，且已开启系统简体中文 OCR（`zh-Hans-CN`：Windows 设置 → 时间和语言 → 语言和区域 → 中文语言包中确认包含「光学字符识别」）。
+- **系统要求**：Windows 10 / 11，需要系统简体中文 OCR（`zh-Hans-CN`）与 WebView2 运行时；悬浮窗内置「运行环境检测」，在托盘右键 **首选项** 中支持一键检测并自动安装缺失组件。
 - **推荐分辨率**：游戏建议运行在 **`1280×720` 及以上**分辨率（720p / 1080p / 2K / 4K 及 16:10 / 21:9 均表现良好；极低分辨率如 `640×480` 因字高像素不足会明显影响 OCR 精度）。
 - **运行方式**：直接下载并双击运行 **`petit-planet-wiki-overlay.exe`**（会有一次 UAC 管理员授权确认，用于兼容以管理员身份运行的游戏热键捕获与窗口置顶）。首次启动无本地 `data/` 时会自动联网下载全套识别索引至 `%LOCALAPPDATA%\PetitPlanetWiki\data`。
 - **运行日志**：位于 `%LOCALAPPDATA%\PetitPlanetWiki\overlay.log`。

@@ -85,6 +85,8 @@
     draftVk: 0x73,
     dataSync: null,
     appUpdate: null,
+    envReport: null,
+    envRepairingId: null,
   };
 
   // ---- DOM Refs ----
@@ -99,6 +101,7 @@
   const elSearchForm = document.getElementById("search-form");
   const elSearchInput = document.getElementById("search-input");
   const elSearchDropdown = document.getElementById("search-dropdown");
+  const elEnvWarnBadge = document.getElementById("env-warn-badge");
   const elAppUpdateBadge = document.getElementById("app-update-badge");
   const elSyncBadge = document.getElementById("sync-badge");
   const elElapsedBadge = document.getElementById("elapsed-badge");
@@ -133,6 +136,10 @@
   const elBtnSyncData = document.getElementById("btn-sync-data");
   const elCaution = document.getElementById("prefs-caution");
   const elPrefsMessage = document.getElementById("prefs-message");
+  const elEnvSummaryPill = document.getElementById("env-summary-pill");
+  const elBtnEnvRecheck = document.getElementById("btn-env-recheck");
+  const elEnvList = document.getElementById("env-list");
+  const elEnvActionMsg = document.getElementById("env-action-msg");
 
   // ---- Iframe Navigation ----
   function normalizeRoute(route) {
@@ -913,6 +920,7 @@
     elPrefsModal.classList.remove("hidden");
     renderPrefsModalState();
     void refreshPreferences();
+    void recheckEnvironment(true);
   }
 
   function closePreferences() {
@@ -937,6 +945,7 @@
   });
 
   elBtnPrefs.addEventListener("click", openPreferences);
+  elEnvWarnBadge.addEventListener("click", openPreferences);
   elSyncBadge.addEventListener("click", openPreferences);
   elAppUpdateBadge.addEventListener("click", openPreferences);
   elBtnPrefsClose.addEventListener("click", closePreferences);
@@ -1226,6 +1235,136 @@
     }
   });
 
+  // ---- Environment Check & One-Click Repair ----
+  function showEnvActionMsg(ok, text) {
+    if (!text) {
+      elEnvActionMsg.classList.add("hidden");
+      elEnvActionMsg.textContent = "";
+      return;
+    }
+    elEnvActionMsg.textContent = text;
+    elEnvActionMsg.classList.remove("hidden", "error");
+    if (!ok) elEnvActionMsg.classList.add("error");
+  }
+
+  function renderEnvReport(report) {
+    if (!report || !Array.isArray(report.items)) return;
+    state.envReport = report;
+
+    const missingCount = Number(report.missing_count || 0);
+    if (report.all_ok || missingCount === 0) {
+      elEnvWarnBadge.classList.add("hidden");
+      elEnvSummaryPill.textContent = "全部就绪";
+      elEnvSummaryPill.className = "env-pill ok";
+    } else {
+      elEnvWarnBadge.classList.remove("hidden");
+      elEnvWarnBadge.textContent = `环境缺项 (${missingCount})`;
+      elEnvSummaryPill.textContent = `${missingCount} 项异常`;
+      elEnvSummaryPill.className = "env-pill warn";
+    }
+
+    elEnvList.innerHTML = report.items
+      .map((item) => {
+        const cls = item.ok ? "ok" : "bad";
+        const repairing = state.envRepairingId === item.id;
+        const repairBtn =
+          !item.ok && item.can_repair
+            ? `<button type="button" class="env-repair-btn" data-env-repair="${escapeHtml(item.id)}" ${repairing ? "disabled" : ""}>${repairing ? "部署中…" : escapeHtml(item.repair_label || "一键修复")}</button>`
+            : "";
+        return `
+          <div class="env-row ${cls}">
+            <div class="env-main">
+              <div class="env-title-line">
+                <span class="env-dot ${cls}"></span>
+                <span>${escapeHtml(item.name)}</span>
+                <span class="env-status-tag">${escapeHtml(item.status)}</span>
+              </div>
+              <div class="env-detail">${escapeHtml(item.detail)}</div>
+            </div>
+            ${repairBtn}
+          </div>
+        `;
+      })
+      .join("");
+
+    Array.from(elEnvList.querySelectorAll("[data-env-repair]")).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-env-repair");
+        if (id) void repairEnvItem(id);
+      });
+    });
+  }
+
+  async function refreshEnvironmentStatus() {
+    try {
+      const res = await invokeTauri("get_environment_status");
+      if (res) {
+        renderEnvReport(res);
+      } else {
+        renderEnvReport({
+          all_ok: true,
+          missing_count: 0,
+          items: [
+            {
+              id: "preview",
+              name: "桌面端环境检查",
+              ok: true,
+              status: "浏览器预览",
+              detail: "运行桌面 exe 时将自动检查中文 OCR、WebView2、本地索引与权限",
+              can_repair: false,
+              repair_label: "",
+            },
+          ],
+        });
+      }
+    } catch {
+      // ignore preview fallback
+    }
+  }
+
+  async function recheckEnvironment(silent = false) {
+    elBtnEnvRecheck.disabled = true;
+    elBtnEnvRecheck.textContent = "检测中…";
+    if (!silent) showEnvActionMsg(true, "");
+    try {
+      const res = await invokeTauri("check_environment");
+      if (res) renderEnvReport(res);
+    } catch (e) {
+      showEnvActionMsg(false, `环境检测失败：${String(e)}`);
+    } finally {
+      elBtnEnvRecheck.disabled = false;
+      elBtnEnvRecheck.textContent = "重新检测";
+    }
+  }
+
+  async function repairEnvItem(id) {
+    if (state.envRepairingId) return;
+    state.envRepairingId = id;
+    if (state.envReport) renderEnvReport(state.envReport);
+    showEnvActionMsg(
+      true,
+      id === "ocr"
+        ? "正在后台调用系统 DISM / PowerShell 部署简体中文 OCR 组件，可能需要 1~3 分钟，请勿关闭程序…"
+        : "正在后台自动下载并部署缺失组件，请稍候…"
+    );
+    try {
+      const res = await invokeTauri("repair_environment_item", { id });
+      state.envRepairingId = null;
+      if (res) {
+        if (res.report) renderEnvReport(res.report);
+        showEnvActionMsg(Boolean(res.ok), res.message || (res.ok ? "修复完成" : "修复失败"));
+      }
+    } catch (e) {
+      state.envRepairingId = null;
+      if (state.envReport) renderEnvReport(state.envReport);
+      showEnvActionMsg(false, `自动部署异常：${String(e)}`);
+    }
+  }
+
+  elBtnEnvRecheck.addEventListener("click", () => {
+    void recheckEnvironment(false);
+  });
+
   // ---- Resolution-Adaptive Viewport Sizing ----
   function applyOverlayViewport(vp) {
     if (!vp || !elOverlayShell) return;
@@ -1263,12 +1402,17 @@
     renderAppUpdateStatus(status);
   };
 
+  window.__handleEnvReport = (report) => {
+    renderEnvReport(report);
+  };
+
   // Boot
   initPrefsControls();
   void refreshAppVersion();
   void refreshPreferences();
   void refreshDataSyncStatus();
   void refreshAppUpdateStatus();
+  void refreshEnvironmentStatus();
   if (window.__PENDING_OVERLAY_VIEWPORT__) {
     applyOverlayViewport(window.__PENDING_OVERLAY_VIEWPORT__);
     delete window.__PENDING_OVERLAY_VIEWPORT__;
@@ -1290,5 +1434,9 @@
   if (window.__PENDING_APP_UPDATE__) {
     renderAppUpdateStatus(window.__PENDING_APP_UPDATE__);
     delete window.__PENDING_APP_UPDATE__;
+  }
+  if (window.__PENDING_ENV_REPORT__) {
+    renderEnvReport(window.__PENDING_ENV_REPORT__);
+    delete window.__PENDING_ENV_REPORT__;
   }
 })();

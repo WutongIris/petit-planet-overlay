@@ -244,19 +244,19 @@ pub fn spawn_hotkey_thread<F, E>(
     on_trigger: F,
     on_escape: E,
 ) where
-    F: Fn(&WinOcr) + Send + 'static,
+    F: Fn(Option<&WinOcr>) + Send + 'static,
     E: Fn() + Send + 'static,
 {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let ocr = match WinOcr::new() {
+        let mut ocr_opt = match WinOcr::new() {
             Ok(o) => {
                 log_line("WinOcr(zh-Hans-CN) initialized OK");
-                o
+                Some(o)
             }
             Err(e) => {
-                log_line(&format!("WinOcr init FAILED: {e}"));
-                return;
+                log_line(&format!("WinOcr init skipped (will allow fallback/repair): {e}"));
+                None
             }
         };
 
@@ -309,7 +309,13 @@ pub fn spawn_hotkey_thread<F, E>(
 
             if triggered && last_trigger.elapsed() >= Duration::from_millis(220) {
                 last_trigger = Instant::now();
-                on_trigger(&ocr);
+                if ocr_opt.is_none() {
+                    if let Ok(o) = WinOcr::new() {
+                        log_line("WinOcr(zh-Hans-CN) initialized lazily");
+                        ocr_opt = Some(o);
+                    }
+                }
+                on_trigger(ocr_opt.as_ref());
             }
 
             // Close overlay reliably via ESC even when keyboard focus is inside cross-origin iframe

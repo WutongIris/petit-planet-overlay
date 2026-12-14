@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>星布谷地博物志 · 游戏内速查悬浮窗</title>
-  <link rel="icon" type="image/png" href="./icon.png?shell=1.0.1" />
-  <link rel="stylesheet" href="./styles.css?shell=1.0.1" />
+  <link rel="icon" type="image/png" href="./icon.png?shell=1.0.2" />
+  <link rel="stylesheet" href="./styles.css?shell=1.0.2" />
 </head>
 <body>
   <div id="overlay-backdrop" class="overlay-backdrop">
@@ -33,6 +33,7 @@
           </div>
 
           <div class="header-right">
+            <button id="env-warn-badge" type="button" class="env-warn-badge hidden" title="检测到缺少运行环境，点击前往首选项修复">环境缺项</button>
             <button id="app-update-badge" type="button" class="update-badge hidden" title="发现程序新版本，点击查看详情"></button>
             <button id="sync-badge" type="button" class="sync-badge hidden" title="点击查看识别索引热更详情"></button>
             <span id="elapsed-badge" class="elapsed-badge hidden"></span>
@@ -135,6 +136,18 @@
           </div>
         </div>
 
+        <div class="env-box">
+          <div class="env-head">
+            <div class="section-label" style="margin-bottom:0">
+              运行环境检测
+              <span id="env-summary-pill" class="env-pill">检测中…</span>
+            </div>
+            <button id="btn-env-recheck" type="button" class="btn-light">重新检测</button>
+          </div>
+          <div id="env-list" class="env-list"></div>
+          <div id="env-action-msg" class="alert-message hidden" style="margin-top:8px"></div>
+        </div>
+
         <div id="prefs-caution" class="alert-caution hidden"></div>
         <div id="prefs-message" class="alert-message hidden"></div>
       </div>
@@ -149,6 +162,6 @@
     </div>
   </div>
 
-  <script src="./app.js?shell=1.0.1"></script>
+  <script src="./app.js?shell=1.0.2"></script>
 </body>
 </html>

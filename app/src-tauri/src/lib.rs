@@ -1,5 +1,6 @@
 mod assets;
 mod capture;
+mod env_check;
 mod hotkey;
 mod matcher;
 mod ocr;
@@ -26,6 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::assets::{find_matcher_data_dir, hot_update_data_dir};
+use crate::env_check::{
+    ensure_webview2_before_tauri, install_chinese_ocr, install_webview2_runtime,
+    run_environment_checks, EnvCheckReport, EnvRepairResult,
+};
 use crate::hotkey::{
     app_data_dir, load_saved_hotkey_from_path, save_hotkey_to_path, settings_file_path,
     spawn_hotkey_thread, HotkeyConfig, HotkeyLoopState, HotkeyStatus, HotkeyThreadCmd,
@@ -54,6 +59,7 @@ struct AppState {
     asset_base: String,
     sync_status: Arc<Mutex<DataSyncStatus>>,
     app_update_status: Arc<Mutex<AppUpdateStatus>>,
+    env_report: Arc<Mutex<EnvCheckReport>>,
     recording_hotkey: Arc<AtomicBool>,
     modal_open: Arc<AtomicBool>,
     hotkey_status: Arc<Mutex<HotkeyStatus>>,
@@ -164,6 +170,37 @@ fn run_app_update_check_once(
     }
     push_app_update_status(app, &status);
     status
+}
+
+fn push_env_report(app: &AppHandle, report: &EnvCheckReport) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(json_str) = serde_json::to_string(report) {
+            let js = format!(
+                "if (window.__handleEnvReport) {{ window.__handleEnvReport({json_str}); }} else {{ window.__PENDING_ENV_REPORT__ = {json_str}; }}"
+            );
+            let _ = win.eval(&js);
+        }
+    }
+}
+
+fn run_env_check_once(
+    app: &AppHandle,
+    asset_base: &str,
+    matcher: &Arc<RwLock<Arc<WikiMatcher>>>,
+    active_data_dir: &Arc<Mutex<PathBuf>>,
+    env_report: &Arc<Mutex<EnvCheckReport>>,
+) -> EnvCheckReport {
+    let cur_dir = active_data_dir
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| hot_update_data_dir());
+    let matcher_ready = !snapshot_matcher(matcher).is_empty();
+    let report = run_environment_checks(asset_base, &cur_dir, matcher_ready, true);
+    if let Ok(mut guard) = env_report.lock() {
+        *guard = report.clone();
+    }
+    push_env_report(app, &report);
+    report
 }
 
 fn bring_window_to_front(win: &tauri::WebviewWindow) {
@@ -342,9 +379,40 @@ fn perform_capture_and_show(
     app: &AppHandle,
     visible: &AtomicBool,
     matcher: &WikiMatcher,
-    ocr: &WinOcr,
+    maybe_ocr: Option<&WinOcr>,
 ) {
     let t0 = std::time::Instant::now();
+    let lazy_ocr: Option<WinOcr>;
+    let ocr = match maybe_ocr {
+        Some(existing) => existing,
+        None => match WinOcr::new() {
+            Ok(created) => {
+                lazy_ocr = Some(created);
+                lazy_ocr.as_ref().expect("just constructed")
+            }
+            Err(err) => {
+                let (client, mon) = capture::foreground_client_and_monitor();
+                let outcome = LookupOutcome {
+                    matched: false,
+                    name: String::new(),
+                    id: None,
+                    kind: String::new(),
+                    route: Some("/".into()),
+                    ocr_text: String::new(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    candidates: Vec::new(),
+                    error: Some(format!(
+                        "未检测到系统简体中文 OCR 组件，请点击右上角「首选项」一键自动安装（{err}）"
+                    )),
+                    cooking_context: None,
+                    free_explore_context: None,
+                    gift_context: None,
+                };
+                push_lookup_and_show(app, visible, &outcome, Some(client), Some(mon));
+                return;
+            }
+        },
+    };
     if matcher.is_empty() {
         let (client, mon) = capture::foreground_client_and_monitor();
         let outcome = LookupOutcome {
@@ -420,9 +488,8 @@ fn rescan_active_window(app: AppHandle, state: State<'_, AppState>) {
     let mat = snapshot_matcher(&state.matcher);
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Ok(ocr) = WinOcr::new() {
-            perform_capture_and_show(&app_clone, &vis, &mat, &ocr);
-        }
+        let ocr_opt = WinOcr::new().ok();
+        perform_capture_and_show(&app_clone, &vis, &mat, ocr_opt.as_ref());
     });
 }
 
@@ -495,6 +562,69 @@ async fn check_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<
     })
     .await
     .map_err(|e| format!("检查程序版本任务异常: {e}"))
+}
+
+#[tauri::command]
+fn get_environment_status(state: State<'_, AppState>) -> Result<EnvCheckReport, String> {
+    state
+        .env_report
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "读取运行环境状态失败".to_string())
+}
+
+#[tauri::command]
+async fn check_environment(app: AppHandle, state: State<'_, AppState>) -> Result<EnvCheckReport, String> {
+    let asset_base = state.asset_base.clone();
+    let matcher = Arc::clone(&state.matcher);
+    let active_data_dir = Arc::clone(&state.active_data_dir);
+    let env_report = Arc::clone(&state.env_report);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_env_check_once(&app, &asset_base, &matcher, &active_data_dir, &env_report)
+    })
+    .await
+    .map_err(|e| format!("环境检测任务异常: {e}"))
+}
+
+#[tauri::command]
+async fn repair_environment_item(
+    id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EnvRepairResult, String> {
+    let asset_base = state.asset_base.clone();
+    let matcher = Arc::clone(&state.matcher);
+    let active_data_dir = Arc::clone(&state.active_data_dir);
+    let sync_status = Arc::clone(&state.sync_status);
+    let env_report = Arc::clone(&state.env_report);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (ok, message) = match id.as_str() {
+            "ocr" => match install_chinese_ocr() {
+                Ok(msg) => (true, msg),
+                Err(err) => (false, err),
+            },
+            "webview2" => match install_webview2_runtime() {
+                Ok(msg) => (true, msg),
+                Err(err) => (false, err),
+            },
+            "data" => {
+                let st = run_data_sync_once(&app, &asset_base, &matcher, &active_data_dir, &sync_status);
+                let ok = st.error.is_none() && !snapshot_matcher(&matcher).is_empty();
+                (ok, st.message)
+            }
+            _ => (false, format!("不支持自动修复的环境项: {id}")),
+        };
+        let report = run_env_check_once(&app, &asset_base, &matcher, &active_data_dir, &env_report);
+        EnvRepairResult {
+            id,
+            ok,
+            message,
+            report,
+        }
+    })
+    .await
+    .map_err(|e| format!("环境修复任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -581,6 +711,7 @@ pub fn run() {
         "--- Starting Petit Planet Wiki Overlay v{} ---",
         env!("CARGO_PKG_VERSION")
     ));
+    ensure_webview2_before_tauri();
     let maybe_modules_dir = find_matcher_data_dir();
     let cold_bootstrap = maybe_modules_dir.is_none();
     let modules_dir = maybe_modules_dir.unwrap_or_else(hot_update_data_dir);
@@ -618,6 +749,18 @@ pub fn run() {
     let asset_base = resolve_asset_base();
     log_line(&format!("Using Wiki asset base: {asset_base}"));
 
+    let initial_env_report = run_environment_checks(
+        &asset_base,
+        &modules_dir,
+        !need_immediate_sync,
+        false,
+    );
+    log_line(&format!(
+        "Initial environment check: all_ok={} missing={}",
+        initial_env_report.all_ok, initial_env_report.missing_count
+    ));
+    let env_report = Arc::new(Mutex::new(initial_env_report));
+
     let initial_hotkey = load_saved_hotkey_from_path(&settings_file_path());
     let initial_label = initial_hotkey.display_label();
     log_line(&format!("Configured hotkey: {initial_label}"));
@@ -645,6 +788,7 @@ pub fn run() {
         asset_base: asset_base.clone(),
         sync_status: Arc::clone(&sync_status),
         app_update_status: Arc::clone(&app_update_status),
+        env_report: Arc::clone(&env_report),
         recording_hotkey: Arc::clone(&recording_hotkey),
         modal_open: Arc::clone(&modal_open),
         hotkey_status: Arc::clone(&hotkey_status),
@@ -671,6 +815,9 @@ pub fn run() {
             check_data_update,
             get_app_update_status,
             check_app_update,
+            get_environment_status,
+            check_environment,
+            repair_environment_item,
             open_external_url,
         ])
         .setup(move |app| {
@@ -742,9 +889,8 @@ pub fn run() {
                         std::thread::spawn(move || unsafe {
                             std::thread::sleep(Duration::from_millis(250));
                             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                            if let Ok(ocr) = WinOcr::new() {
-                                perform_capture_and_show(&app_clone, &vis, &mat, &ocr);
-                            }
+                            let ocr_opt = WinOcr::new().ok();
+                            perform_capture_and_show(&app_clone, &vis, &mat, ocr_opt.as_ref());
                         });
                     }
                     "prefs" => {
@@ -806,7 +952,7 @@ pub fn run() {
                 }
             }
 
-            // Silent background hot-update (data/ index + release version check)
+            // Silent background hot-update (data/ index + release version check + env refresh)
             {
                 let app_sync = app.handle().clone();
                 let base_sync = asset_base;
@@ -814,12 +960,14 @@ pub fn run() {
                 let dir_sync = Arc::clone(&active_data_dir);
                 let status_sync = Arc::clone(&sync_status);
                 let app_upd_sync = Arc::clone(&app_update_status);
+                let env_sync = Arc::clone(&env_report);
                 std::thread::spawn(move || {
                     if !need_immediate_sync {
                         std::thread::sleep(Duration::from_millis(1500));
                     }
                     run_data_sync_once(&app_sync, &base_sync, &mat_sync, &dir_sync, &status_sync);
                     run_app_update_check_once(&app_sync, &base_sync, &app_upd_sync);
+                    run_env_check_once(&app_sync, &base_sync, &mat_sync, &dir_sync, &env_sync);
                 });
             }
             Ok(())
