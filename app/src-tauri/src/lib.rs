@@ -967,7 +967,11 @@ pub fn run() {
                     }
                     run_data_sync_once(&app_sync, &base_sync, &mat_sync, &dir_sync, &status_sync);
                     run_app_update_check_once(&app_sync, &base_sync, &app_upd_sync);
-                    run_env_check_once(&app_sync, &base_sync, &mat_sync, &dir_sync, &env_sync);
+                    let rep = run_env_check_once(&app_sync, &base_sync, &mat_sync, &dir_sync, &env_sync);
+                    log_line(&format!(
+                        "Background environment check: all_ok={} missing={}",
+                        rep.all_ok, rep.missing_count
+                    ));
                 });
             }
             Ok(())

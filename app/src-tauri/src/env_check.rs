@@ -168,14 +168,19 @@ pub fn detect_webview2_version() -> Option<String> {
 }
 
 pub fn check_ocr_ready() -> Result<(), String> {
-    unsafe {
+    std::thread::spawn(|| unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let res = WinOcr::new().map(|_| ());
+        let res = {
+            let engine = WinOcr::new();
+            engine.map(|_| ())
+        };
         if hr.is_ok() {
             CoUninitialize();
         }
         res
-    }
+    })
+    .join()
+    .map_err(|_| "OCR 检测线程异常退出".to_string())?
 }
 
 pub fn install_webview2_runtime() -> Result<String, String> {
@@ -343,30 +348,42 @@ pub fn run_environment_checks(
     asset_base: &str,
     data_dir: &Path,
     matcher_ready: bool,
-    probe_network: bool,
+    probe_runtime: bool,
 ) -> EnvCheckReport {
     let mut items = Vec::with_capacity(5);
 
     // 1. Windows Chinese OCR (zh-Hans-CN)
-    match check_ocr_ready() {
-        Ok(()) => items.push(EnvCheckItem {
+    if probe_runtime {
+        match check_ocr_ready() {
+            Ok(()) => items.push(EnvCheckItem {
+                id: "ocr".to_string(),
+                name: "简体中文 OCR".to_string(),
+                ok: true,
+                status: "已就绪".to_string(),
+                detail: "Windows zh-Hans-CN 光学字符识别引擎可用".to_string(),
+                can_repair: false,
+                repair_label: String::new(),
+            }),
+            Err(err) => items.push(EnvCheckItem {
+                id: "ocr".to_string(),
+                name: "简体中文 OCR".to_string(),
+                ok: false,
+                status: "未启用".to_string(),
+                detail: format!("缺少系统中文 OCR 组件（{err}）"),
+                can_repair: true,
+                repair_label: "自动安装".to_string(),
+            }),
+        }
+    } else {
+        items.push(EnvCheckItem {
             id: "ocr".to_string(),
             name: "简体中文 OCR".to_string(),
             ok: true,
-            status: "已就绪".to_string(),
-            detail: "Windows zh-Hans-CN 光学字符识别引擎可用".to_string(),
+            status: "待检测".to_string(),
+            detail: "启动后后台检测 zh-Hans-CN 组件".to_string(),
             can_repair: false,
             repair_label: String::new(),
-        }),
-        Err(err) => items.push(EnvCheckItem {
-            id: "ocr".to_string(),
-            name: "简体中文 OCR".to_string(),
-            ok: false,
-            status: "未启用".to_string(),
-            detail: format!("缺少系统中文 OCR 组件（{err}）"),
-            can_repair: true,
-            repair_label: "自动安装".to_string(),
-        }),
+        });
     }
 
     // 2. WebView2 Runtime
@@ -426,7 +443,7 @@ pub fn run_environment_checks(
 
     // 4. Online Wiki Connectivity
     let base = asset_base.trim().trim_end_matches('/');
-    if probe_network {
+    if probe_runtime {
         let probe_url = format!("{base}/overlay-release/latest.json");
         match http_get_bytes(&probe_url, 4_000) {
             Ok(_) => items.push(EnvCheckItem {
