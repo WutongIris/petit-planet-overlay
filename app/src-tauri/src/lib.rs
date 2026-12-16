@@ -10,20 +10,26 @@ mod updater;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, SetForegroundWindow, SetWindowPos, ASFW_ANY,
-    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, BringWindowToTop, GetCursorPos, PostMessageW, SetForegroundWindow,
+    SetWindowPos, ASFW_ANY, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
+    WM_NCLBUTTONDOWN,
 };
 
 use crate::assets::{find_matcher_data_dir, hot_update_data_dir};
@@ -32,8 +38,10 @@ use crate::env_check::{
     run_environment_checks, EnvCheckReport, EnvRepairResult,
 };
 use crate::hotkey::{
-    app_data_dir, load_saved_hotkey_from_path, save_hotkey_to_path, settings_file_path,
-    spawn_hotkey_thread, HotkeyConfig, HotkeyLoopState, HotkeyStatus, HotkeyThreadCmd,
+    app_data_dir, load_saved_hotkey_from_path, load_saved_window_prefs_from_path,
+    save_hotkey_to_path, save_window_prefs_to_path, settings_file_path, spawn_hotkey_thread,
+    HotkeyConfig, HotkeyLoopState, HotkeyStatus, HotkeyThreadCmd, WindowBounds,
+    WindowLayoutPrefs,
 };
 use crate::matcher::{LookupOutcome, MatchCandidate, WikiMatcher};
 use crate::ocr::WinOcr;
@@ -64,8 +72,46 @@ struct AppState {
     modal_open: Arc<AtomicBool>,
     hotkey_status: Arc<Mutex<HotkeyStatus>>,
     hotkey_cmd_tx: Mutex<Option<mpsc::Sender<HotkeyThreadCmd>>>,
+    window_prefs: Arc<Mutex<WindowLayoutPrefs>>,
+    suppress_bounds_until_ms: Arc<AtomicU64>,
+    bounds_dirty: Arc<AtomicBool>,
+    _bounds_save_tx: Mutex<Option<mpsc::Sender<()>>>,
     tray_scan_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_icon: Mutex<Option<TrayIcon<tauri::Wry>>>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn snapshot_window_prefs(prefs: &Mutex<WindowLayoutPrefs>) -> WindowLayoutPrefs {
+    match prefs.lock() {
+        Ok(g) => g.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn push_window_layout_prefs(app: &AppHandle, prefs: &WindowLayoutPrefs) {
+    if let Some(win) = app.get_webview_window("main") {
+        if let Ok(json_str) = serde_json::to_string(prefs) {
+            let js = format!(
+                "if (window.__handleWindowLayoutPrefs) {{ window.__handleWindowLayoutPrefs({json_str}); }} else {{ window.__PENDING_WINDOW_LAYOUT_PREFS__ = {json_str}; }}"
+            );
+            let _ = win.eval(&js);
+        }
+    }
+}
+
+fn flush_window_prefs_if_dirty(prefs: &Mutex<WindowLayoutPrefs>, dirty: &AtomicBool) {
+    if dirty.swap(false, Ordering::SeqCst) {
+        let snap = snapshot_window_prefs(prefs);
+        if let Err(e) = save_window_prefs_to_path(&settings_file_path(), &snap) {
+            log_line(&format!("Failed saving window prefs: {e}"));
+        }
+    }
 }
 
 fn snapshot_matcher(matcher: &RwLock<Arc<WikiMatcher>>) -> Arc<WikiMatcher> {
@@ -279,11 +325,111 @@ fn compute_overlay_viewport(
     }
 }
 
+fn rect_overlap_size(a: capture::RectPx, b: capture::RectPx) -> (i32, i32) {
+    let ix0 = a.x.max(b.x);
+    let iy0 = a.y.max(b.y);
+    let ix1 = (a.x + a.w).min(b.x + b.w);
+    let iy1 = (a.y + a.h).min(b.y + b.h);
+    ((ix1 - ix0).max(0), (iy1 - iy0).max(0))
+}
+
+fn send_viewport_to_js(win: &tauri::WebviewWindow, vp: &OverlayViewport) {
+    if let Ok(vp_json) = serde_json::to_string(vp) {
+        let js = format!(
+            "if (window.__setOverlayViewport) {{ window.__setOverlayViewport({vp_json}); }} else {{ window.__PENDING_OVERLAY_VIEWPORT__ = {vp_json}; }}"
+        );
+        let _ = win.eval(&js);
+    }
+}
+
+fn apply_clamped_bounds_on_monitor(
+    win: &tauri::WebviewWindow,
+    mon: capture::RectPx,
+    dpi: f64,
+    saved: &WindowBounds,
+    center_on: Option<capture::RectPx>,
+) {
+    let safe_dpi = if dpi.is_finite() && dpi > 0.5 { dpi } else { 1.0 };
+    let min_w = (520.0 * safe_dpi).round().min(mon.w.max(320) as f64);
+    let min_h = (360.0 * safe_dpi).round().min(mon.h.max(240) as f64);
+    let win_w = (saved.width as f64).clamp(min_w, mon.w.max(320) as f64) as u32;
+    let win_h = (saved.height as f64).clamp(min_h, mon.h.max(240) as f64) as u32;
+    let (desired_x, desired_y) = match center_on {
+        Some(active) => (
+            active.x + (active.w - (win_w as i32)) / 2,
+            active.y + (active.h - (win_h as i32)) / 2,
+        ),
+        None => (saved.x, saved.y),
+    };
+    let max_x = mon.x + (mon.w - (win_w as i32)).max(0);
+    let max_y = mon.y + (mon.h - (win_h as i32)).max(0);
+    let win_x = desired_x.clamp(mon.x, max_x);
+    let win_y = desired_y.clamp(mon.y, max_y);
+
+    let _ = win.set_size(PhysicalSize::new(win_w, win_h));
+    let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
+    send_viewport_to_js(
+        win,
+        &OverlayViewport {
+            width: ((win_w as f64) / safe_dpi).round().max(320.0) as u32,
+            height: ((win_h as f64) / safe_dpi).round().max(240.0) as u32,
+            offset_x: 0,
+            offset_y: 0,
+        },
+    );
+}
+
 fn apply_window_viewport(
     win: &tauri::WebviewWindow,
     client: Option<capture::RectPx>,
     monitor: Option<capture::RectPx>,
+    window_prefs: &WindowLayoutPrefs,
+    suppress_bounds_until_ms: &AtomicU64,
 ) {
+    // Suppress WindowEvent::Moved / Resized echoes triggered by programmatic sizing/positioning.
+    suppress_bounds_until_ms.store(now_epoch_ms().saturating_add(450), Ordering::SeqCst);
+    let _ = win.set_resizable(!window_prefs.locked);
+
+    if let Some(saved) = &window_prefs.bounds {
+        let saved_rect = capture::RectPx {
+            x: saved.x,
+            y: saved.y,
+            w: saved.width as i32,
+            h: saved.height as i32,
+        };
+        let monitors = win.available_monitors().unwrap_or_default();
+        let mut best_mon: Option<(capture::RectPx, f64, i64)> = None;
+        for m in &monitors {
+            let pos = m.position();
+            let sz = m.size();
+            let mrect = capture::RectPx {
+                x: pos.x,
+                y: pos.y,
+                w: sz.width as i32,
+                h: sz.height as i32,
+            };
+            let (ox, oy) = rect_overlap_size(saved_rect, mrect);
+            if ox >= 80 && oy >= 60 {
+                let area = (ox as i64) * (oy as i64);
+                if best_mon.as_ref().map(|b| area > b.2).unwrap_or(true) {
+                    best_mon = Some((mrect, m.scale_factor(), area));
+                }
+            }
+        }
+
+        if let Some((mon, scale, _)) = best_mon {
+            apply_clamped_bounds_on_monitor(win, mon, scale, saved, None);
+            return;
+        }
+
+        if let Some(mon) = monitor {
+            let _ = win.set_position(PhysicalPosition::new(mon.x, mon.y));
+            let scale = win.scale_factor().unwrap_or(1.0);
+            apply_clamped_bounds_on_monitor(win, mon, scale, saved, Some(client.unwrap_or(mon)));
+            return;
+        }
+    }
+
     if let Some(mon) = monitor {
         let _ = win.set_position(PhysicalPosition::new(mon.x, mon.y));
         let scale = win.scale_factor().unwrap_or(1.0);
@@ -308,12 +454,7 @@ fn apply_window_viewport(
         let win_y = desired_y.clamp(mon.y, max_y);
         let _ = win.set_size(PhysicalSize::new(win_w, win_h));
         let _ = win.set_position(PhysicalPosition::new(win_x, win_y));
-        if let Ok(vp_json) = serde_json::to_string(&vp) {
-            let js = format!(
-                "if (window.__setOverlayViewport) {{ window.__setOverlayViewport({vp_json}); }} else {{ window.__PENDING_OVERLAY_VIEWPORT__ = {vp_json}; }}"
-            );
-            let _ = win.eval(&js);
-        }
+        send_viewport_to_js(win, &vp);
     }
 }
 
@@ -322,9 +463,12 @@ fn open_preferences_window(
     visible: &AtomicBool,
     client: Option<capture::RectPx>,
     monitor: Option<capture::RectPx>,
+    window_prefs: &WindowLayoutPrefs,
+    suppress_bounds_until_ms: &AtomicU64,
 ) {
     if let Some(win) = app.get_webview_window("main") {
-        apply_window_viewport(&win, client, monitor);
+        apply_window_viewport(&win, client, monitor, window_prefs, suppress_bounds_until_ms);
+        push_window_layout_prefs(app, window_prefs);
         let _ = win.eval(
             "if (window.__openWikiPreferences) { window.__openWikiPreferences(); } else { window.__PENDING_OPEN_PREFERENCES__ = true; }",
         );
@@ -354,9 +498,12 @@ fn push_lookup_and_show(
     outcome: &LookupOutcome,
     client: Option<capture::RectPx>,
     monitor: Option<capture::RectPx>,
+    window_prefs: &WindowLayoutPrefs,
+    suppress_bounds_until_ms: &AtomicU64,
 ) {
     if let Some(win) = app.get_webview_window("main") {
-        apply_window_viewport(&win, client, monitor);
+        apply_window_viewport(&win, client, monitor, window_prefs, suppress_bounds_until_ms);
+        push_window_layout_prefs(app, window_prefs);
         if let Ok(json_str) = serde_json::to_string(outcome) {
             let js = format!(
                 "if (window.__handleWikiLookup) {{ window.__handleWikiLookup({json_str}); }} else {{ window.__PENDING_WIKI_LOOKUP__ = {json_str}; }}"
@@ -368,11 +515,17 @@ fn push_lookup_and_show(
     }
 }
 
-fn hide_main_window(app: &AppHandle, visible: &AtomicBool) {
+fn hide_main_window(
+    app: &AppHandle,
+    visible: &AtomicBool,
+    window_prefs: &Mutex<WindowLayoutPrefs>,
+    bounds_dirty: &AtomicBool,
+) {
+    visible.store(false, Ordering::SeqCst);
+    flush_window_prefs_if_dirty(window_prefs, bounds_dirty);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
-    visible.store(false, Ordering::SeqCst);
 }
 
 fn perform_capture_and_show(
@@ -380,6 +533,8 @@ fn perform_capture_and_show(
     visible: &AtomicBool,
     matcher: &WikiMatcher,
     maybe_ocr: Option<&WinOcr>,
+    window_prefs: &Mutex<WindowLayoutPrefs>,
+    suppress_bounds_until_ms: &AtomicU64,
 ) {
     let t0 = std::time::Instant::now();
     let lazy_ocr: Option<WinOcr>;
@@ -392,6 +547,7 @@ fn perform_capture_and_show(
             }
             Err(err) => {
                 let (client, mon) = capture::foreground_client_and_monitor();
+                let wp_snap = snapshot_window_prefs(window_prefs);
                 let outcome = LookupOutcome {
                     matched: false,
                     name: String::new(),
@@ -408,13 +564,22 @@ fn perform_capture_and_show(
                     free_explore_context: None,
                     gift_context: None,
                 };
-                push_lookup_and_show(app, visible, &outcome, Some(client), Some(mon));
+                push_lookup_and_show(
+                    app,
+                    visible,
+                    &outcome,
+                    Some(client),
+                    Some(mon),
+                    &wp_snap,
+                    suppress_bounds_until_ms,
+                );
                 return;
             }
         },
     };
     if matcher.is_empty() {
         let (client, mon) = capture::foreground_client_and_monitor();
+        let wp_snap = snapshot_window_prefs(window_prefs);
         let outcome = LookupOutcome {
             matched: false,
             name: String::new(),
@@ -432,9 +597,18 @@ fn perform_capture_and_show(
             free_explore_context: None,
             gift_context: None,
         };
-        push_lookup_and_show(app, visible, &outcome, Some(client), Some(mon));
+        push_lookup_and_show(
+            app,
+            visible,
+            &outcome,
+            Some(client),
+            Some(mon),
+            &wp_snap,
+            suppress_bounds_until_ms,
+        );
         return;
     }
+    let wp_snap = snapshot_window_prefs(window_prefs);
     match capture::capture_overlay_scan_region() {
         Ok(frame) => {
             let monitor = frame.monitor;
@@ -451,7 +625,15 @@ fn perform_capture_and_show(
                 outcome.gift_context.as_ref().map(|c| c.mode.as_str()),
                 outcome.ocr_text
             ));
-            push_lookup_and_show(app, visible, &outcome, Some(client), Some(monitor));
+            push_lookup_and_show(
+                app,
+                visible,
+                &outcome,
+                Some(client),
+                Some(monitor),
+                &wp_snap,
+                suppress_bounds_until_ms,
+            );
         }
         Err(err) => {
             let elapsed = t0.elapsed().as_millis() as u64;
@@ -470,7 +652,15 @@ fn perform_capture_and_show(
                 free_explore_context: None,
                 gift_context: None,
             };
-            push_lookup_and_show(app, visible, &outcome, None, None);
+            push_lookup_and_show(
+                app,
+                visible,
+                &outcome,
+                None,
+                None,
+                &wp_snap,
+                suppress_bounds_until_ms,
+            );
         }
     }
 }
@@ -478,7 +668,7 @@ fn perform_capture_and_show(
 #[tauri::command]
 fn hide_overlay(app: AppHandle, state: State<'_, AppState>) {
     log_line("IPC hide_overlay invoked");
-    hide_main_window(&app, &state.visible);
+    hide_main_window(&app, &state.visible, &state.window_prefs, &state.bounds_dirty);
 }
 
 #[tauri::command]
@@ -486,10 +676,12 @@ fn rescan_active_window(app: AppHandle, state: State<'_, AppState>) {
     let app_clone = app.clone();
     let vis = Arc::clone(&state.visible);
     let mat = snapshot_matcher(&state.matcher);
+    let wp = Arc::clone(&state.window_prefs);
+    let sup = Arc::clone(&state.suppress_bounds_until_ms);
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let ocr_opt = WinOcr::new().ok();
-        perform_capture_and_show(&app_clone, &vis, &mat, ocr_opt.as_ref());
+        perform_capture_and_show(&app_clone, &vis, &mat, ocr_opt.as_ref(), &wp, &sup);
     });
 }
 
@@ -500,6 +692,146 @@ fn get_preferences(state: State<'_, AppState>) -> Result<HotkeyStatus, String> {
         .lock()
         .map(|g| g.clone())
         .map_err(|_| "读取快捷键状态失败".to_string())
+}
+
+#[tauri::command]
+fn get_window_layout_prefs(state: State<'_, AppState>) -> Result<WindowLayoutPrefs, String> {
+    Ok(snapshot_window_prefs(&state.window_prefs))
+}
+
+#[tauri::command]
+fn set_window_locked(
+    locked: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WindowLayoutPrefs, String> {
+    let win_opt = app.get_webview_window("main");
+    let current_bounds = if let Some(win) = &win_opt {
+        let _ = win.set_resizable(!locked);
+        if state.visible.load(Ordering::SeqCst) && !win.is_minimized().unwrap_or(false) {
+            if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                if size.width >= 320 && size.height >= 240 && pos.x > -30000 && pos.y > -30000 {
+                    Some(WindowBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let updated = {
+        let mut guard = state
+            .window_prefs
+            .lock()
+            .map_err(|_| "窗口布局配置锁定失败".to_string())?;
+        guard.locked = locked;
+        if let Some(b) = current_bounds {
+            guard.bounds = Some(b);
+        }
+        guard.clone()
+    };
+    state.bounds_dirty.store(false, Ordering::SeqCst);
+    save_window_prefs_to_path(&settings_file_path(), &updated)?;
+    push_window_layout_prefs(&app, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn reset_window_bounds(app: AppHandle, state: State<'_, AppState>) -> Result<WindowLayoutPrefs, String> {
+    let updated = {
+        let mut guard = state
+            .window_prefs
+            .lock()
+            .map_err(|_| "窗口布局配置锁定失败".to_string())?;
+        guard.bounds = None;
+        guard.clone()
+    };
+    state.bounds_dirty.store(false, Ordering::SeqCst);
+    save_window_prefs_to_path(&settings_file_path(), &updated)?;
+
+    if let Some(win) = app.get_webview_window("main") {
+        let mon_rect = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| capture::RectPx {
+                x: m.position().x,
+                y: m.position().y,
+                w: m.size().width as i32,
+                h: m.size().height as i32,
+            })
+            .unwrap_or_else(|| capture::foreground_client_and_monitor().1);
+        apply_window_viewport(
+            &win,
+            None,
+            Some(mon_rect),
+            &updated,
+            &state.suppress_bounds_until_ms,
+        );
+    }
+    push_window_layout_prefs(&app, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn start_window_drag(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let locked = snapshot_window_prefs(&state.window_prefs).locked;
+    if locked {
+        return Ok(());
+    }
+    state.suppress_bounds_until_ms.store(0, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        win.start_dragging().map_err(|e| format!("拖动窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_window_resize(
+    direction: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let locked = snapshot_window_prefs(&state.window_prefs).locked;
+    if locked {
+        return Ok(());
+    }
+    let ht: u32 = match direction.trim().to_ascii_lowercase().as_str() {
+        "n" | "north" => HTTOP,
+        "s" | "south" => HTBOTTOM,
+        "e" | "east" => HTRIGHT,
+        "w" | "west" => HTLEFT,
+        "ne" | "northeast" => HTTOPRIGHT,
+        "nw" | "northwest" => HTTOPLEFT,
+        "se" | "southeast" => HTBOTTOMRIGHT,
+        "sw" | "southwest" => HTBOTTOMLEFT,
+        other => return Err(format!("无效的缩放方向: {other}")),
+    };
+    state.suppress_bounds_until_ms.store(0, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        let hwnd_raw = win.hwnd().map_err(|e| format!("获取窗口句柄失败: {e}"))?;
+        unsafe {
+            let hwnd = HWND(hwnd_raw.0);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let lparam = LPARAM(((pt.y as isize) << 16) | ((pt.x as isize) & 0xFFFF));
+            let _ = ReleaseCapture();
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(ht as usize), lparam)
+                .map_err(|e| format!("缩放窗口失败: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -762,8 +1094,13 @@ pub fn run() {
     let env_report = Arc::new(Mutex::new(initial_env_report));
 
     let initial_hotkey = load_saved_hotkey_from_path(&settings_file_path());
+    let initial_window_prefs = load_saved_window_prefs_from_path(&settings_file_path());
     let initial_label = initial_hotkey.display_label();
-    log_line(&format!("Configured hotkey: {initial_label}"));
+    log_line(&format!(
+        "Configured hotkey: {initial_label}; window_locked={} has_saved_bounds={}",
+        initial_window_prefs.locked,
+        initial_window_prefs.bounds.is_some()
+    ));
 
     let initial_status = HotkeyStatus {
         modifiers: initial_hotkey.modifiers.clone(),
@@ -779,7 +1116,34 @@ pub fn run() {
     let recording_hotkey = Arc::new(AtomicBool::new(false));
     let modal_open = Arc::new(AtomicBool::new(false));
     let hotkey_status = Arc::new(Mutex::new(initial_status));
+    let window_prefs = Arc::new(Mutex::new(initial_window_prefs.clone()));
+    let suppress_bounds_until_ms = Arc::new(AtomicU64::new(0));
+    let bounds_dirty = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = mpsc::channel::<HotkeyThreadCmd>();
+    let (bounds_save_tx, bounds_save_rx) = mpsc::channel::<()>();
+
+    // Debounced background persistence for manual window moves/resizes
+    {
+        let wp_bg = Arc::clone(&window_prefs);
+        let dirty_bg = Arc::clone(&bounds_dirty);
+        std::thread::spawn(move || {
+            while bounds_save_rx.recv().is_ok() {
+                loop {
+                    match bounds_save_rx.recv_timeout(Duration::from_millis(400)) {
+                        Ok(()) => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            flush_window_prefs_if_dirty(&wp_bg, &dirty_bg);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            flush_window_prefs_if_dirty(&wp_bg, &dirty_bg);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let app_state = AppState {
         visible: Arc::clone(&visible),
@@ -793,6 +1157,10 @@ pub fn run() {
         modal_open: Arc::clone(&modal_open),
         hotkey_status: Arc::clone(&hotkey_status),
         hotkey_cmd_tx: Mutex::new(Some(cmd_tx)),
+        window_prefs: Arc::clone(&window_prefs),
+        suppress_bounds_until_ms: Arc::clone(&suppress_bounds_until_ms),
+        bounds_dirty: Arc::clone(&bounds_dirty),
+        _bounds_save_tx: Mutex::new(Some(bounds_save_tx.clone())),
         tray_scan_item: Mutex::new(None),
         tray_icon: Mutex::new(None),
     };
@@ -809,6 +1177,11 @@ pub fn run() {
             reset_hotkey,
             set_hotkey_recording,
             set_modal_open,
+            get_window_layout_prefs,
+            set_window_locked,
+            reset_window_bounds,
+            start_window_drag,
+            start_window_resize,
             search_catalog,
             get_app_version,
             get_data_sync_status,
@@ -830,15 +1203,62 @@ pub fn run() {
             let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(shell_entry.into()))
                 .title("星布谷地博物志 悬浮窗")
                 .inner_size(1280.0, 720.0)
+                .min_inner_size(520.0, 360.0)
                 .visible(false)
                 .transparent(false)
                 .decorations(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .shadow(true)
-                .resizable(false)
+                .resizable(!initial_window_prefs.locked)
                 .initialization_script(&init_script)
                 .build()?;
+
+            // Record manual user move/resize bounds when visible and unlocked
+            {
+                let win_ev = main_win.clone();
+                let vis_ev = Arc::clone(&visible);
+                let wp_ev = Arc::clone(&window_prefs);
+                let sup_ev = Arc::clone(&suppress_bounds_until_ms);
+                let dirty_ev = Arc::clone(&bounds_dirty);
+                let tx_ev = bounds_save_tx.clone();
+                main_win.on_window_event(move |event| {
+                    if !matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+                        return;
+                    }
+                    if !vis_ev.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if now_epoch_ms() <= sup_ev.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if win_ev.is_minimized().unwrap_or(false) {
+                        return;
+                    }
+                    let (Ok(pos), Ok(size)) = (win_ev.outer_position(), win_ev.outer_size()) else {
+                        return;
+                    };
+                    if size.width < 320 || size.height < 240 || pos.x <= -30000 || pos.y <= -30000 {
+                        return;
+                    }
+                    if let Ok(mut guard) = wp_ev.lock() {
+                        if guard.locked {
+                            return;
+                        }
+                        let new_bounds = WindowBounds {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width,
+                            height: size.height,
+                        };
+                        if guard.bounds.as_ref() != Some(&new_bounds) {
+                            guard.bounds = Some(new_bounds);
+                            dirty_ev.store(true, Ordering::SeqCst);
+                            let _ = tx_ev.send(());
+                        }
+                    }
+                });
+            }
 
             let hwnd_raw = main_win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
             let overlay_hwnd = Arc::new(AtomicIsize::new(hwnd_raw));
@@ -856,6 +1276,9 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&show_i, &scan_i, &prefs_i, &quit_i])?;
             let vis_tray = Arc::clone(&visible);
             let mat_tray = Arc::clone(&matcher);
+            let wp_tray = Arc::clone(&window_prefs);
+            let sup_tray = Arc::clone(&suppress_bounds_until_ms);
+            let dirty_tray = Arc::clone(&bounds_dirty);
 
             let tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().cloned().unwrap())
@@ -880,24 +1303,44 @@ pub fn run() {
                             free_explore_context: None,
                             gift_context: None,
                         };
-                        push_lookup_and_show(app_h, &vis_tray, &outcome, Some(client), Some(mon));
+                        let wp_snap = snapshot_window_prefs(&wp_tray);
+                        push_lookup_and_show(
+                            app_h,
+                            &vis_tray,
+                            &outcome,
+                            Some(client),
+                            Some(mon),
+                            &wp_snap,
+                            &sup_tray,
+                        );
                     }
                     "scan" => {
                         let app_clone = app_h.clone();
                         let vis = Arc::clone(&vis_tray);
                         let mat = snapshot_matcher(&mat_tray);
+                        let wp = Arc::clone(&wp_tray);
+                        let sup = Arc::clone(&sup_tray);
                         std::thread::spawn(move || unsafe {
                             std::thread::sleep(Duration::from_millis(250));
                             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                             let ocr_opt = WinOcr::new().ok();
-                            perform_capture_and_show(&app_clone, &vis, &mat, ocr_opt.as_ref());
+                            perform_capture_and_show(&app_clone, &vis, &mat, ocr_opt.as_ref(), &wp, &sup);
                         });
                     }
                     "prefs" => {
                         let (client, mon) = capture::foreground_client_and_monitor();
-                        open_preferences_window(app_h, &vis_tray, Some(client), Some(mon));
+                        let wp_snap = snapshot_window_prefs(&wp_tray);
+                        open_preferences_window(
+                            app_h,
+                            &vis_tray,
+                            Some(client),
+                            Some(mon),
+                            &wp_snap,
+                            &sup_tray,
+                        );
                     }
                     "quit" => {
+                        flush_window_prefs_if_dirty(&wp_tray, &dirty_tray);
                         app_h.exit(0);
                     }
                     _ => {}
@@ -918,8 +1361,13 @@ pub fn run() {
                     let vis_hk = Arc::clone(&visible);
                     let mat_hk = Arc::clone(&matcher);
                     let modal_hk = Arc::clone(&modal_open);
+                    let wp_hk = Arc::clone(&window_prefs);
+                    let sup_hk = Arc::clone(&suppress_bounds_until_ms);
+                    let dirty_hk = Arc::clone(&bounds_dirty);
                     let app_esc = app.handle().clone();
                     let vis_esc = Arc::clone(&visible);
+                    let wp_esc = Arc::clone(&window_prefs);
+                    let dirty_esc = Arc::clone(&bounds_dirty);
                     spawn_hotkey_thread(
                         initial_hotkey,
                         HotkeyLoopState {
@@ -934,18 +1382,25 @@ pub fn run() {
                             if vis_hk.load(Ordering::SeqCst) {
                                 log_line("Hotkey toggle -> hide overlay");
                                 modal_hk.store(false, Ordering::SeqCst);
-                                hide_main_window(&app_hk, &vis_hk);
+                                hide_main_window(&app_hk, &vis_hk, &wp_hk, &dirty_hk);
                             } else {
                                 log_line("Hotkey toggle -> capture & show overlay");
                                 modal_hk.store(false, Ordering::SeqCst);
                                 let mat_snap = snapshot_matcher(&mat_hk);
-                                perform_capture_and_show(&app_hk, &vis_hk, &mat_snap, ocr);
+                                perform_capture_and_show(
+                                    &app_hk,
+                                    &vis_hk,
+                                    &mat_snap,
+                                    ocr,
+                                    &wp_hk,
+                                    &sup_hk,
+                                );
                             }
                         },
                         move || {
                             if vis_esc.load(Ordering::SeqCst) {
                                 log_line("Escape key -> hide overlay");
-                                hide_main_window(&app_esc, &vis_esc);
+                                hide_main_window(&app_esc, &vis_esc, &wp_esc, &dirty_esc);
                             }
                         },
                     );

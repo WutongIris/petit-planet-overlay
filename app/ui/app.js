@@ -87,10 +87,15 @@
     appUpdate: null,
     envReport: null,
     envRepairingId: null,
+    windowPrefs: {
+      locked: false,
+      bounds: null,
+    },
   };
 
   // ---- DOM Refs ----
   const elOverlayShell = document.getElementById("overlay-shell");
+  const elHeaderBar = document.querySelector(".header-bar");
   const elFrame = document.getElementById("wiki-frame");
   const elFrameStatus = document.getElementById("frame-status");
   const elFrameStatusText = document.getElementById("frame-status-text");
@@ -105,6 +110,7 @@
   const elAppUpdateBadge = document.getElementById("app-update-badge");
   const elSyncBadge = document.getElementById("sync-badge");
   const elElapsedBadge = document.getElementById("elapsed-badge");
+  const elBtnWinLock = document.getElementById("btn-win-lock");
   const elBtnPrefs = document.getElementById("btn-prefs");
   const elBtnHide = document.getElementById("btn-hide");
 
@@ -136,6 +142,9 @@
   const elBtnSyncData = document.getElementById("btn-sync-data");
   const elCaution = document.getElementById("prefs-caution");
   const elPrefsMessage = document.getElementById("prefs-message");
+  const elWinLayoutSummary = document.getElementById("win-layout-summary");
+  const elBtnPrefsWinLock = document.getElementById("btn-prefs-win-lock");
+  const elBtnPrefsWinReset = document.getElementById("btn-prefs-win-reset");
   const elEnvSummaryPill = document.getElementById("env-summary-pill");
   const elBtnEnvRecheck = document.getElementById("btn-env-recheck");
   const elEnvList = document.getElementById("env-list");
@@ -811,13 +820,131 @@
     elBtnHide.title = `按 ${state.hotkeyStatus.label} 或 ESC 关闭遮罩`;
   }
 
+  function renderWindowLayoutPrefs() {
+    const wp = state.windowPrefs || { locked: false, bounds: null };
+    const locked = Boolean(wp.locked);
+    if (elOverlayShell) {
+      elOverlayShell.classList.toggle("is-locked", locked);
+    }
+    if (elBtnWinLock) {
+      elBtnWinLock.classList.toggle("is-locked", locked);
+      elBtnWinLock.textContent = locked ? "🔒 已锁定" : "🔓 可调整";
+      elBtnWinLock.title = locked
+        ? "窗口位置和大小已锁定；点击解锁后可拖动顶栏移动或拖动边框缩放"
+        : "拖动顶栏移动位置、拖动边框调整大小；点击锁定防止误触";
+    }
+    if (elBtnPrefsWinLock) {
+      elBtnPrefsWinLock.textContent = locked ? "🔒 解锁以调整" : "🔓 锁定窗口";
+    }
+    if (elWinLayoutSummary) {
+      if (wp.bounds && typeof wp.bounds.width === "number" && typeof wp.bounds.height === "number") {
+        elWinLayoutSummary.textContent = `已记忆：${wp.bounds.width} × ${wp.bounds.height} · 位置 (${wp.bounds.x}, ${wp.bounds.y})${locked ? "（已锁定）" : ""}`;
+      } else {
+        elWinLayoutSummary.textContent = locked
+          ? "自适应居中（已锁定，解锁后可自由拖动调节）"
+          : "自适应居中（拖动顶栏或边框后自动记忆）";
+      }
+    }
+  }
+
+  function applyWindowLayoutPrefs(prefs) {
+    if (!prefs) return;
+    state.windowPrefs = {
+      locked: Boolean(prefs.locked),
+      bounds: prefs.bounds || null,
+    };
+    renderWindowLayoutPrefs();
+  }
+
   async function refreshPreferences() {
     try {
-      const res = await invokeTauri("get_preferences");
-      if (res) applyHotkeyStatus(res);
+      const [hkRes, wpRes] = await Promise.all([
+        invokeTauri("get_preferences"),
+        invokeTauri("get_window_layout_prefs"),
+      ]);
+      if (hkRes) applyHotkeyStatus(hkRes);
+      if (wpRes) applyWindowLayoutPrefs(wpRes);
     } catch {
       // ignore
     }
+  }
+
+  async function toggleWindowLocked() {
+    const nextLocked = !(state.windowPrefs && state.windowPrefs.locked);
+    try {
+      const res = await invokeTauri("set_window_locked", { locked: nextLocked });
+      if (res) {
+        applyWindowLayoutPrefs(res);
+      } else {
+        applyWindowLayoutPrefs({ ...(state.windowPrefs || {}), locked: nextLocked });
+      }
+      if (state.preferencesOpen) {
+        showPrefsMessage(
+          true,
+          nextLocked ? "已锁定悬浮窗位置与大小。" : "已解锁：可拖动顶栏移动，拖动边框缩放。"
+        );
+      }
+    } catch (e) {
+      if (state.preferencesOpen) showPrefsMessage(false, `切换锁定状态失败：${String(e)}`);
+    }
+  }
+
+  if (elHeaderBar) {
+    elHeaderBar.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (state.windowPrefs && state.windowPrefs.locked) return;
+      const target = e.target;
+      if (
+        target &&
+        typeof target.closest === "function" &&
+        target.closest("button, input, select, textarea, a, .search-wrap, .resize-handle")
+      ) {
+        return;
+      }
+      e.preventDefault();
+      void invokeTauri("start_window_drag");
+    });
+  }
+
+  Array.from(document.querySelectorAll("[data-resize-dir]")).forEach((handle) => {
+    handle.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (state.windowPrefs && state.windowPrefs.locked) return;
+      const direction = handle.getAttribute("data-resize-dir");
+      if (!direction) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void invokeTauri("start_window_resize", { direction });
+    });
+  });
+
+  if (elBtnWinLock) {
+    elBtnWinLock.addEventListener("click", () => {
+      void toggleWindowLocked();
+    });
+  }
+  if (elBtnPrefsWinLock) {
+    elBtnPrefsWinLock.addEventListener("click", () => {
+      void toggleWindowLocked();
+    });
+  }
+  if (elBtnPrefsWinReset) {
+    elBtnPrefsWinReset.addEventListener("click", async () => {
+      elBtnPrefsWinReset.disabled = true;
+      try {
+        const res = await invokeTauri("reset_window_bounds");
+        if (res) {
+          applyWindowLayoutPrefs(res);
+        } else {
+          applyWindowLayoutPrefs({ ...(state.windowPrefs || {}), bounds: null });
+        }
+        showPrefsMessage(true, "已恢复默认自适应居中位置与大小。");
+      } catch (e) {
+        showPrefsMessage(false, `重置窗口失败：${String(e)}`);
+      } finally {
+        elBtnPrefsWinReset.disabled = false;
+      }
+    });
   }
 
   async function setHotkeyRecording(active) {
@@ -1406,13 +1533,22 @@
     renderEnvReport(report);
   };
 
+  window.__handleWindowLayoutPrefs = (prefs) => {
+    applyWindowLayoutPrefs(prefs);
+  };
+
   // Boot
   initPrefsControls();
+  renderWindowLayoutPrefs();
   void refreshAppVersion();
   void refreshPreferences();
   void refreshDataSyncStatus();
   void refreshAppUpdateStatus();
   void refreshEnvironmentStatus();
+  if (window.__PENDING_WINDOW_LAYOUT_PREFS__) {
+    applyWindowLayoutPrefs(window.__PENDING_WINDOW_LAYOUT_PREFS__);
+    delete window.__PENDING_WINDOW_LAYOUT_PREFS__;
+  }
   if (window.__PENDING_OVERLAY_VIEWPORT__) {
     applyOverlayViewport(window.__PENDING_OVERLAY_VIEWPORT__);
     delete window.__PENDING_OVERLAY_VIEWPORT__;

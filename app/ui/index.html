@@ -4,12 +4,22 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>星布谷地博物志 · 游戏内速查悬浮窗</title>
-  <link rel="icon" type="image/png" href="./icon.png?shell=1.0.2" />
-  <link rel="stylesheet" href="./styles.css?shell=1.0.2" />
+  <link rel="icon" type="image/png" href="./icon.png?shell=1.0.3" />
+  <link rel="stylesheet" href="./styles.css?shell=1.0.3" />
 </head>
 <body>
   <div id="overlay-backdrop" class="overlay-backdrop">
     <div id="overlay-shell" class="overlay-shell" role="dialog" aria-label="星布谷地博物志速查">
+      <!-- Window Resize Handles (active when unlocked) -->
+      <div class="resize-handle resize-n" data-resize-dir="n" aria-hidden="true"></div>
+      <div class="resize-handle resize-s" data-resize-dir="s" aria-hidden="true"></div>
+      <div class="resize-handle resize-w" data-resize-dir="w" aria-hidden="true"></div>
+      <div class="resize-handle resize-e" data-resize-dir="e" aria-hidden="true"></div>
+      <div class="resize-handle resize-nw" data-resize-dir="nw" aria-hidden="true"></div>
+      <div class="resize-handle resize-ne" data-resize-dir="ne" aria-hidden="true"></div>
+      <div class="resize-handle resize-sw" data-resize-dir="sw" aria-hidden="true"></div>
+      <div class="resize-handle resize-se" data-resize-dir="se" aria-hidden="true"></div>
+
       <!-- Top Header -->
       <header class="overlay-header">
         <div class="header-bar">
@@ -37,6 +47,14 @@
             <button id="app-update-badge" type="button" class="update-badge hidden" title="发现程序新版本，点击查看详情"></button>
             <button id="sync-badge" type="button" class="sync-badge hidden" title="点击查看识别索引热更详情"></button>
             <span id="elapsed-badge" class="elapsed-badge hidden"></span>
+            <button
+              id="btn-win-lock"
+              type="button"
+              class="btn-dark btn-win-lock"
+              title="拖动顶栏移动位置、拖动边框调整大小；点击锁定防止误触"
+            >
+              🔓 可调整
+            </button>
             <button id="btn-prefs" type="button" class="btn-dark btn-hotkey" title="打开首选项修改识别快捷键">
               快捷键: F4
             </button>
@@ -121,6 +139,20 @@
           </div>
         </div>
 
+        <div class="win-box">
+          <div class="win-row">
+            <div class="win-info">
+              <div class="section-label" style="margin-bottom:2px">悬浮窗位置与大小</div>
+              <div id="win-layout-summary" class="sync-msg">自适应居中（解锁时拖动顶栏或边框后自动记忆）</div>
+              <div class="sync-sub">每次打开自动记忆上次大小与位置；锁定后可防止误触移动或缩放</div>
+            </div>
+            <div class="win-actions">
+              <button id="btn-prefs-win-lock" type="button" class="btn-light">🔓 锁定窗口</button>
+              <button id="btn-prefs-win-reset" type="button" class="btn-light">恢复默认居中</button>
+            </div>
+          </div>
+        </div>
+
         <div class="sync-box">
           <div class="sync-row">
             <div class="sync-info">
@@ -162,6 +194,6 @@
     </div>
   </div>
 
-  <script src="./app.js?shell=1.0.2"></script>
+  <script src="./app.js?shell=1.0.3"></script>
 </body>
 </html>

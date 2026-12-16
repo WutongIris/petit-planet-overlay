@@ -38,10 +38,28 @@ impl Default for HotkeyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedSettings {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WindowLayoutPrefs {
     #[serde(default)]
-    hotkey: HotkeyConfig,
+    pub locked: bool,
+    #[serde(default)]
+    pub bounds: Option<WindowBounds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedSettings {
+    #[serde(default)]
+    pub hotkey: HotkeyConfig,
+    #[serde(default)]
+    pub window: WindowLayoutPrefs,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,25 +165,46 @@ impl HotkeyConfig {
     }
 }
 
-pub fn load_saved_hotkey_from_path(path: &Path) -> HotkeyConfig {
+pub fn load_settings_from_path(path: &Path) -> PersistedSettings {
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(parsed) = serde_json::from_str::<PersistedSettings>(&raw) {
-            if let Ok(norm) = parsed.hotkey.normalized() {
-                return norm;
-            }
+            return parsed;
         }
+    }
+    PersistedSettings::default()
+}
+
+pub fn save_settings_to_path(path: &Path, settings: &PersistedSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let json =
+        serde_json::to_string_pretty(settings).map_err(|e| format!("序列化设置失败: {e}"))?;
+    std::fs::write(path, json).map_err(|e| format!("写入设置文件失败: {e}"))
+}
+
+pub fn load_saved_hotkey_from_path(path: &Path) -> HotkeyConfig {
+    let settings = load_settings_from_path(path);
+    if let Ok(norm) = settings.hotkey.normalized() {
+        return norm;
     }
     HotkeyConfig::default()
 }
 
 pub fn save_hotkey_to_path(path: &Path, cfg: &HotkeyConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    }
-    let payload = PersistedSettings { hotkey: cfg.clone() };
-    let json =
-        serde_json::to_string_pretty(&payload).map_err(|e| format!("序列化设置失败: {e}"))?;
-    std::fs::write(path, json).map_err(|e| format!("写入设置文件失败: {e}"))
+    let mut settings = load_settings_from_path(path);
+    settings.hotkey = cfg.clone();
+    save_settings_to_path(path, &settings)
+}
+
+pub fn load_saved_window_prefs_from_path(path: &Path) -> WindowLayoutPrefs {
+    load_settings_from_path(path).window
+}
+
+pub fn save_window_prefs_to_path(path: &Path, prefs: &WindowLayoutPrefs) -> Result<(), String> {
+    let mut settings = load_settings_from_path(path);
+    settings.window = prefs.clone();
+    save_settings_to_path(path, &settings)
 }
 
 unsafe fn register_primary_hotkey(cfg: &HotkeyConfig) -> HotkeyStatus {

@@ -30,6 +30,7 @@ body {
 }
 
 .overlay-shell {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -37,6 +38,99 @@ body {
   overflow: hidden;
   border: 1px solid #9e917e;
   background: #f6f1e7;
+}
+
+.overlay-shell:not(.is-locked) .header-bar {
+  cursor: grab;
+}
+
+.overlay-shell:not(.is-locked) .header-bar:active {
+  cursor: grabbing;
+}
+
+.overlay-shell:not(.is-locked) .header-bar button,
+.overlay-shell:not(.is-locked) .header-bar input,
+.overlay-shell:not(.is-locked) .header-bar a {
+  cursor: pointer;
+}
+
+.overlay-shell:not(.is-locked) .header-bar input {
+  cursor: text;
+}
+
+/* Edge / Corner Resize Handles (active when unlocked) */
+.resize-handle {
+  position: absolute;
+  z-index: 60;
+}
+
+.resize-n {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.resize-s {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.resize-w {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.resize-e {
+  right: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.resize-nw {
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.resize-ne {
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.resize-sw {
+  bottom: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.resize-se {
+  bottom: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.overlay-shell.is-locked .resize-handle {
+  display: none;
+  pointer-events: none;
 }
 
 /* Header */
@@ -112,6 +206,23 @@ button {
 
 .btn-hotkey:hover {
   border-color: #b34b28 !important;
+}
+
+.btn-win-lock {
+  font-size: 11px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+.btn-win-lock.is-locked {
+  border-color: #c88e36;
+  background: #3b2d1b;
+  color: #f6dcb0;
+}
+
+.btn-win-lock.is-locked:hover {
+  border-color: #e4ab52;
+  color: #fff3da;
 }
 
 .btn-akane {
@@ -1040,21 +1151,31 @@ button {
   color: #7b6f62;
 }
 
-.sync-box {
+.sync-box,
+.win-box {
   border-top: 1px solid #e4dccd;
   padding-top: 12px;
 }
 
-.sync-row {
+.sync-row,
+.win-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
 
-.sync-info {
+.sync-info,
+.win-info {
   min-width: 0;
   flex: 1;
+}
+
+.win-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .sync-msg {
